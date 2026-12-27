@@ -1,0 +1,20 @@
+<Solution>
+  <Folder Name="/Solution Items/">
+    <File Path="docker-compose.yml" />
+    <File Path="scheme.png" />
+  </Folder>
+  <Project Path="OrderFlow.Api/OrderFlow.Api.csproj">
+    <BuildDependency Project="OrderFlow.Application/OrderFlow.Application.csproj" />
+    <BuildDependency Project="OrderFlow.Infrastructure/OrderFlow.Infrastructure.csproj" />
+  </Project>
+  <Project Path="OrderFlow.Application/OrderFlow.Application.csproj">
+    <BuildDependency Project="OrderFlow.Domain/OrderFlow.Domain.csproj" />
+  </Project>
+  <Project Path="OrderFlow.Domain.Tests/OrderFlow.Domain.Tests.csproj" />
+  <Project Path="OrderFlow.Domain/OrderFlow.Domain.csproj" />
+  <Project Path="OrderFlow.Infrastructure/OrderFlow.Infrastructure.csproj">
+    <BuildDependency Project="OrderFlow.Application/OrderFlow.Application.csproj" />
+    <BuildDependency Project="OrderFlow.Domain/OrderFlow.Domain.csproj" />
+  </Project>
+  <Project Path="OrderFlow.Worker/OrderFlow.Worker.csproj" Id="ef3b0a93-39cb-475b-8d82-b4d4e222d6c8" />
+</Solution>
