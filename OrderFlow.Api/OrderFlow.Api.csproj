@@ -30,4 +30,8 @@
     <Folder Include="Services\" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="OrderFlow.Api.Tests" />
+  </ItemGroup>
+
 </Project>

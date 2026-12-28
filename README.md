@@ -114,7 +114,7 @@ Important boundaries:
 | Local orchestration | Docker Compose |
 | Cloud | AKS, ACR, Azure Key Vault, managed identities, Microsoft Entra ID |
 | Delivery | GitHub Actions, GitHub OIDC, Azure CLI, kubectl, kubelogin |
-| Tests | xUnit for domain and Worker behavior; Node's built-in test runner for SignalR recovery behavior |
+| Tests | xUnit for API, domain, and Worker behavior; Node's built-in test runner for SignalR recovery behavior |
 
 Exact dependency versions are recorded in the project files and [client/package.json](client/package.json); the frontend dependency graph is locked by `package-lock.json`.
 
@@ -128,6 +128,7 @@ OrderFlow.Api\
   Consumers\OrderStatusChangedConsumer.cs
   Hubs\OrderHub.cs
   Program.cs
+OrderFlow.Api.Tests\
 OrderFlow.Application\
   Abstractions\IApplicationDbContext.cs
   Orders\OrderService.cs
@@ -180,6 +181,7 @@ flowchart TD
     Infra --> Domain["OrderFlow.Domain"]
     App --> Domain
     Tests["OrderFlow.Domain.Tests"] --> Domain
+    ApiTests["OrderFlow.Api.Tests"] --> API
     WorkerTests["OrderFlow.Worker.Tests"] --> Worker
 ```
 
@@ -475,7 +477,7 @@ Domain creation rejects blank customer names, nonpositive amounts, and blank ide
 
 The API has ProblemDetails exception/status middleware, but that is not a complete business-error mapping layer.
 
-The Development branch maps OpenAPI and Scalar, and the generator expects `/openapi/v1.json`. **The current `Program.cs` does not register `AddOpenApi()`**, so restore that registration before relying on Development startup, Scalar, or API generation. The Production path used in AKS does not map those documentation endpoints.
+The API registers OpenAPI generation and maps the OpenAPI and Scalar endpoints in Development. The generator expects `/openapi/v1.json`. The Production path used in AKS does not map those documentation endpoints.
 
 ## Azure infrastructure
 
@@ -785,8 +787,6 @@ Migrations run while the old application version can still be active. Schema cha
 
 The following commands use PowerShell syntax.
 
-> **Development startup caveat:** The current API maps Development-only OpenAPI endpoints without calling `AddOpenApi()`. Correct that registration in `OrderFlow.Api\Program.cs` before using its Development launch profiles or the default Compose API configuration. This README documents the gap rather than silently changing application code.
-
 ### Option A: Entire application in Docker Compose
 
 On a fresh clone, create the ignored configuration file:
@@ -805,7 +805,7 @@ RABBITMQ_DEFAULT_PASS=
 
 Use a strong SQL Server password and keep SQL password double quotes out of this Compose configuration, as described in `.env.example`. Real credentials must remain local.
 
-After addressing the Development startup caveat above:
+Start the application:
 
 ```powershell
 docker compose up --build -d
@@ -819,6 +819,8 @@ Compose starts SQL Server and RabbitMQ, waits for their health checks, runs the 
 |---|---|
 | `http://localhost:3000` | React application served by Nginx |
 | `http://localhost:8080/api/v1/Orders` | API |
+| `http://localhost:8080/openapi/v1.json` | OpenAPI document (Development only) |
+| `http://localhost:8080/scalar/v1` | Scalar API reference (Development only) |
 | `http://localhost:8080/health` | API health endpoint |
 | `http://localhost:8080/hubs/orders` | SignalR hub base URL, not a normal HTML page |
 | `localhost:1433` | SQL Server |
@@ -938,6 +940,7 @@ Current test coverage is intentionally small:
 
 | Test | What it verifies |
 |---|---|
+| `OpenApiTests` | OpenAPI and Scalar are available in Development, but not mapped in Production |
 | `OrderTests.Create_WithZeroAmount_ThrowsArgumentException` | Domain creation rejects a zero amount |
 | `OrderConsumerTests` | Creation schedules processing with a stable message ID, terminal orders are skipped, and faults do not overwrite completed orders |
 | `client\tests\order-signalr.test.mjs` | Initial connection retry, cache invalidation, reconnect recovery, and retry cancellation using a mocked SignalR connection |
@@ -981,7 +984,7 @@ Do not print Secret values into CI logs or commit local diagnostic output contai
 | Migration Job cannot start | Image-pull access, synchronized Secret existence, SQL reachability, and node resources |
 | API/Worker cannot authenticate to RabbitMQ | Broker's actual credentials versus application Secret values |
 | Data disappears after pod replacement | AKS SQL/RabbitMQ manifests have no persistent data volumes |
-| Local Development API fails around OpenAPI | Missing `AddOpenApi()` registration |
+| OpenAPI returns 404 | Ensure the API is running in Development and use `/openapi/v1.json` |
 
 ## Current limitations and next steps
 

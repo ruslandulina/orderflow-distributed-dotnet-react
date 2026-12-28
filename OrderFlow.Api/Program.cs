@@ -15,6 +15,7 @@ builder.Services.AddInfrastructure(builder.Configuration, busConfig =>
 builder.Services.AddControllers();
 builder.Services.AddHealthChecks();
 builder.Services.AddProblemDetails();
+builder.Services.AddOpenApi();
 
 // <-- Adds IHubContext<OrderHub> to DI container
 var signalRBuilder = builder.Services.AddSignalR();

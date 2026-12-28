@@ -7,6 +7,7 @@
     <BuildDependency Project="OrderFlow.Application/OrderFlow.Application.csproj" />
     <BuildDependency Project="OrderFlow.Infrastructure/OrderFlow.Infrastructure.csproj" />
   </Project>
+  <Project Path="OrderFlow.Api.Tests/OrderFlow.Api.Tests.csproj" />
   <Project Path="OrderFlow.Application/OrderFlow.Application.csproj">
     <BuildDependency Project="OrderFlow.Domain/OrderFlow.Domain.csproj" />
   </Project>
