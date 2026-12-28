@@ -10,8 +10,13 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
-# Run once after az login, with the intended subscription selected.
+# Run once after az login and gh auth login, with the intended subscription selected.
 # The current user must be allowed to create apps, service principals, and role assignments.
+$oidcSettings = gh api "repos/$Repository/actions/oidc/customization/sub" | ConvertFrom-Json
+if (-not $oidcSettings.use_default -or [string]::IsNullOrWhiteSpace($oidcSettings.sub_claim_prefix)) {
+    throw 'The repository must expose its default OIDC subject prefix. Check its OIDC subject customization settings.'
+}
+
 $account = az account show --output json | ConvertFrom-Json
 $RG_ID = az group show --name $ResourceGroup --query id --output tsv
 $cluster = az aks show --resource-group $ResourceGroup --name $AksCluster --output json | ConvertFrom-Json
@@ -49,7 +54,7 @@ if ($cluster.aadProfile.enableAzureRbac) {
 $federatedCredential = @{
     name = 'github-main-branch'
     issuer = 'https://token.actions.githubusercontent.com'
-    subject = "repo:${Repository}:ref:refs/heads/main"
+    subject = "$($oidcSettings.sub_claim_prefix):ref:refs/heads/main"
     audiences = @('api://AzureADTokenExchange')
 }
 

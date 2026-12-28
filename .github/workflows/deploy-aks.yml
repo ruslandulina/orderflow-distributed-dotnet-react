@@ -115,6 +115,8 @@ jobs:
 
       - name: Set up kubelogin
         uses: azure/use-kubelogin@v1
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Set AKS context
         uses: azure/aks-set-context@v4
