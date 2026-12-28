@@ -2,7 +2,7 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 
-RUN dotnet tool install --global dotnet-ef
+RUN dotnet tool install --global dotnet-ef --version 10.0.16
 ENV PATH="$PATH:/root/.dotnet/tools"
 
 COPY ["OrderFlow.Api/OrderFlow.Api.csproj", "OrderFlow.Api/"]

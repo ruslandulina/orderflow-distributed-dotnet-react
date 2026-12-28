@@ -1,0 +1,158 @@
+name: Build and deploy to AKS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: orderflow-aks-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ACR_NAME: orderflowacr2026
+  ACR_LOGIN_SERVER: orderflowacr2026.azurecr.io
+  AZURE_RESOURCE_GROUP: rg-orderflow
+  AKS_CLUSTER_NAME: aks-orderflow
+  KUBE_NAMESPACE: default
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  build:
+    name: Verify .NET and React
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Restore, build, and test .NET
+        run: |
+          dotnet restore OrderFlow.slnx
+          dotnet build OrderFlow.slnx --configuration Release --no-restore
+          dotnet test OrderFlow.Domain.Tests/OrderFlow.Domain.Tests.csproj --configuration Release --no-build --no-restore
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install, check, and build React
+        working-directory: client
+        env:
+          VITE_API_BASE_URL: ""
+        run: |
+          npm ci
+          npm run lint
+          npm test
+          npm run build
+
+  deploy:
+    name: Publish images and deploy
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      MIGRATION_JOB: orderflow-db-migration-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      # Configure these repository secrets and a federated credential for refs/heads/main.
+      # The identity needs ACR push, AKS Cluster User, and namespace deployment permissions.
+      - name: Sign in to Azure using OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign in to ACR
+        run: az acr login --name "$ACR_NAME"
+
+      - name: Build all four images
+        run: |
+          docker build --platform linux/amd64 --file migrator.dockerfile --tag "$ACR_LOGIN_SERVER/orderflow-migrator:$IMAGE_TAG" .
+          docker build --platform linux/amd64 --file OrderFlow.Api/Dockerfile --tag "$ACR_LOGIN_SERVER/orderflow-api:$IMAGE_TAG" .
+          docker build --platform linux/amd64 --file OrderFlow.Worker/Dockerfile --tag "$ACR_LOGIN_SERVER/orderflow-worker:$IMAGE_TAG" .
+          docker build --platform linux/amd64 --file client/Dockerfile --build-arg VITE_API_BASE_URL= --tag "$ACR_LOGIN_SERVER/orderflow-client:$IMAGE_TAG" ./client
+
+      - name: Push all four images
+        run: |
+          for component in migrator api worker client; do
+            docker push "$ACR_LOGIN_SERVER/orderflow-$component:$IMAGE_TAG"
+          done
+
+      - name: Get AKS Kubernetes version
+        id: aks-version
+        run: |
+          version=$(az aks show --resource-group "$AZURE_RESOURCE_GROUP" --name "$AKS_CLUSTER_NAME" --query 'currentKubernetesVersion || kubernetesVersion' --output tsv)
+          test -n "$version"
+          echo "version=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Set up kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: ${{ steps.aks-version.outputs.version }}
+
+      - name: Set up kubelogin
+        uses: azure/use-kubelogin@v1
+
+      - name: Set AKS context
+        uses: azure/aks-set-context@v4
+        with:
+          resource-group: ${{ env.AZURE_RESOURCE_GROUP }}
+          cluster-name: ${{ env.AKS_CLUSTER_NAME }}
+          admin: "false"
+          use-kubelogin: "true"
+
+      # Infrastructure, deployments, and orderflow-secrets must already exist.
+      - name: Check deployment prerequisites
+        run: |
+          kubectl get secret orderflow-secrets --namespace "$KUBE_NAMESPACE" --output name
+          kubectl get deployment orderflow-api orderflow-worker orderflow-client --namespace "$KUBE_NAMESPACE" --output name
+
+      - name: Create migration Job
+        run: |
+          kubectl set image --local --filename k8s/02-migration-job.yaml \
+            "ef-migrator=$ACR_LOGIN_SERVER/orderflow-migrator:$IMAGE_TAG" --output json |
+            jq --arg name "$MIGRATION_JOB" '.metadata.name = $name | .spec.activeDeadlineSeconds = 600' |
+            kubectl create --namespace "$KUBE_NAMESPACE" --filename -
+
+      - name: Wait for migrations
+        run: |
+          if ! kubectl wait --namespace "$KUBE_NAMESPACE" --for=condition=complete --timeout=660s "job/$MIGRATION_JOB"; then
+            kubectl describe job "$MIGRATION_JOB" --namespace "$KUBE_NAMESPACE"
+            kubectl logs "job/$MIGRATION_JOB" --namespace "$KUBE_NAMESPACE" --all-containers=true
+            exit 1
+          fi
+
+      - name: Update application images
+        run: |
+          kubectl set image deployment/orderflow-api "api=$ACR_LOGIN_SERVER/orderflow-api:$IMAGE_TAG" --namespace "$KUBE_NAMESPACE"
+          kubectl set image deployment/orderflow-worker "worker=$ACR_LOGIN_SERVER/orderflow-worker:$IMAGE_TAG" --namespace "$KUBE_NAMESPACE"
+          kubectl set image deployment/orderflow-client "client=$ACR_LOGIN_SERVER/orderflow-client:$IMAGE_TAG" --namespace "$KUBE_NAMESPACE"
+
+      - name: Wait for application rollouts
+        run: |
+          for component in api worker client; do
+            kubectl rollout status "deployment/orderflow-$component" --namespace "$KUBE_NAMESPACE" --timeout=300s
+          done
