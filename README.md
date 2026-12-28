@@ -7,6 +7,8 @@ An event-driven order-processing pet project built with .NET 10, React, SQL Serv
 
 The API accepts an order quickly, a separate Worker processes it asynchronously, and the dashboard refreshes its data when it receives a status notification. The project demonstrates application layering, a transactional bus outbox, background consumers, retries, cursor pagination, real-time notifications, containerization, and Azure OIDC-based delivery.
 
+Commit and branch conventions are documented in [CONTRIBUTING.md](CONTRIBUTING.md).
+
 > **Scope:** This document describes the current source, not an idealized production architecture. Azure infrastructure was checked against the running AKS cluster on **2026-12-28**; later source changes are not necessarily deployed there. Optional features and implementation gaps are identified explicitly.
 
 > [!IMPORTANT]
