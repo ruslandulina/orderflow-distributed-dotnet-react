@@ -7,10 +7,17 @@ An event-driven order-processing pet project built with .NET 10, React, SQL Serv
 
 The API accepts an order quickly, a separate Worker processes it asynchronously, and the dashboard refreshes its data when it receives a status notification. The project demonstrates application layering, a transactional bus outbox, background consumers, retries, cursor pagination, real-time notifications, containerization, and Azure OIDC-based delivery.
 
-> **Scope:** This document describes the checked-in implementation, not an idealized production architecture. Azure infrastructure was also checked against the running AKS cluster on **2026-12-28**. Optional features and implementation gaps are identified explicitly.
+> **Scope:** This document describes the current source, not an idealized production architecture. Azure infrastructure was checked against the running AKS cluster on **2026-12-28**; later source changes are not necessarily deployed there. Optional features and implementation gaps are identified explicitly.
+
+> [!IMPORTANT]
+> **Implemented:** MassTransit consumer inbox/outbox coordinates each Worker's SQL changes and outgoing messages. Completed and Failed orders are not restarted by a repeated creation event. SignalR reconnects invalidate the query cache.
 
 > [!WARNING]
-> **Architecture limitations:** Order creation depends on SQL Server, and the outbox does not guarantee exactly-once processing. Consumers can receive duplicate messages, Worker updates and status events do not have a guaranteed shared transaction, and SignalR notifications are not replayed. In AKS, SQL Server and RabbitMQ have no configured persistent volumes; the public ingress has no TLS, and the application has no user authentication. See [messaging and consistency](#messaging-consistency-and-failure-handling) and the [full limitations list](#current-limitations-and-next-steps).
+> **Remaining limitations:**
+> - **SignalR:** Notifications are not replayed; reconnecting refreshes cached queries instead.
+> - **AKS:** SQL Server and RabbitMQ have no configured persistent volumes. The public ingress has no TLS, and the application has no user authentication.
+>
+> See [messaging and consistency](#messaging-consistency-and-failure-handling) and the [full limitations list](#current-limitations-and-next-steps).
 
 ## Contents
 
@@ -39,7 +46,7 @@ There are **four application images**:
 |---|---|---|
 | `orderflow-client` | Nginx serves the compiled React application | Long-running |
 | `orderflow-api` | HTTP endpoints, SignalR hub, and status-event consumer | Long-running |
-| `orderflow-worker` | Consumes order-created events and processes orders | Long-running |
+| `orderflow-worker` | Starts and processes orders and handles processing faults | Long-running |
 | `orderflow-migrator` | Runs the EF Core migration bundle | One-shot container / Kubernetes Job |
 
 SQL Server and RabbitMQ are additional infrastructure containers. In AKS they run inside the cluster, not as Azure SQL Database or Azure Service Bus.
@@ -62,16 +69,16 @@ flowchart LR
 
     SQL[("SQL Server<br/>Orders + MassTransit tables")]
     Rabbit["RabbitMQ"]
-    Worker["OrderFlow.Worker<br/>OrderCreatedConsumer"]
+    Worker["OrderFlow.Worker<br/>creation, processing, and fault consumers"]
     Migrator["EF migration bundle"]
 
     Browser -->|"POST and GET /api/v1/Orders"| Controller
     Service -->|"Read orders / save order + outbox"| SQL
     SQL -->|"Pending outbox messages"| Delivery
     Delivery -->|"OrderCreatedEvent"| Rabbit
-    Rabbit -->|"order-created queue"| Worker
-    Worker -->|"Read and update order"| SQL
-    Worker -->|"Publish OrderStatusChangedEvent"| Rabbit
+    Rabbit -->|"order-created / process-order / process-order-fault queues"| Worker
+    Worker -->|"Commit order, inbox, and outgoing messages"| SQL
+    Worker -->|"Deliver ProcessOrder and status events via consumer outbox"| Rabbit
     Rabbit -->|"order-status-changed queue"| Relay
     Hub -->|"OrderStatusUpdated via SignalR"| Browser
     Migrator -->|"Apply EF migrations"| SQL
@@ -94,7 +101,7 @@ Important boundaries:
 | Backend | .NET 10, ASP.NET Core controllers, .NET Worker Service |
 | Domain | C# order entity, numeric order-status enum, application-generated UUIDv7 identifiers |
 | Persistence | EF Core 10, SQL Server 2022, code-first migrations |
-| Messaging | MassTransit 8.5, RabbitMQ 3 management image, EF bus outbox |
+| Messaging | MassTransit 8.5, RabbitMQ 3 management image, EF bus and consumer outboxes |
 | Real time | ASP.NET Core SignalR; optional Azure SignalR Service integration |
 | Frontend | React 19, TypeScript, Vite 8 |
 | Server-state management | TanStack Query, generated SDK and query-option helpers |
@@ -105,7 +112,7 @@ Important boundaries:
 | Local orchestration | Docker Compose |
 | Cloud | AKS, ACR, Azure Key Vault, managed identities, Microsoft Entra ID |
 | Delivery | GitHub Actions, GitHub OIDC, Azure CLI, kubectl, kubelogin |
-| Tests | xUnit for the domain; Node's built-in test runner for SignalR recovery behavior |
+| Tests | xUnit for domain and Worker behavior; Node's built-in test runner for SignalR recovery behavior |
 
 Exact dependency versions are recorded in the project files and [client/package.json](client/package.json); the frontend dependency graph is locked by `package-lock.json`.
 
@@ -135,8 +142,12 @@ OrderFlow.Infrastructure\
   DependencyInjection.cs
 OrderFlow.Worker\
   Consumers\OrderCreatedConsumer.cs
+  Consumers\ProcessOrderConsumer.cs
+  Consumers\ProcessOrderFaultConsumer.cs
+  Messages\ProcessOrder.cs
   Program.cs
 OrderFlow.Domain.Tests\
+OrderFlow.Worker.Tests\
 client\
   src\features\create-order\
   src\features\orders-list\
@@ -167,6 +178,7 @@ flowchart TD
     Infra --> Domain["OrderFlow.Domain"]
     App --> Domain
     Tests["OrderFlow.Domain.Tests"] --> Domain
+    WorkerTests["OrderFlow.Worker.Tests"] --> Worker
 ```
 
 | Project | Owns |
@@ -175,7 +187,7 @@ flowchart TD
 | Application | Order use cases, request/response records, integration-event records, and database abstraction |
 | Infrastructure | EF configuration, migrations, SQL Server registration, MassTransit/RabbitMQ setup |
 | API | HTTP and SignalR transport, status-event-to-browser relay |
-| Worker | Order-processing consumer, simulated work, and consumer retry configuration |
+| Worker | Creation, processing, and fault consumers, simulated work, and retry configuration |
 
 The Application project deliberately references EF Core and MassTransit. Its abstraction exposes `DbSet<Order>` and it publishes through `IPublishEndpoint`; this is pragmatic layering rather than complete persistence/messaging independence.
 
@@ -206,15 +218,16 @@ sequenceDiagram
         UI->>API: Refetch order list
         Outbox->>DB: Read pending outbox work
         Outbox->>MQ: Deliver OrderCreatedEvent
-        MQ->>Worker: Consume event
-        Worker->>MQ: Publish Processing status event
-        Worker->>DB: Save Processing status
+        MQ->>Worker: Consume OrderCreatedEvent
+        Worker->>DB: Commit Processing + status event + ProcessOrder in consumer outbox
+        Worker->>MQ: Deliver outbox messages
         MQ->>API: Consume OrderStatusChangedEvent
         API-->>UI: SignalR OrderStatusUpdated
         UI->>API: Refetch orders
+        MQ->>Worker: Consume ProcessOrder
         Note over Worker: Simulated processing: 3 seconds
-        Worker->>MQ: Publish Completed status event
-        Worker->>DB: Save Completed status and processing timestamp
+        Worker->>DB: Commit Completed + status event in consumer outbox
+        Worker->>MQ: Deliver outbox message
         MQ->>API: Consume OrderStatusChangedEvent
         API-->>UI: SignalR OrderStatusUpdated
         UI->>API: Refetch orders
@@ -222,7 +235,7 @@ sequenceDiagram
     end
 ```
 
-The sequence shows the Worker's actual **publish-then-save call order**. Do not interpret it as a guaranteed transaction between the broker and the Worker's database writes; see the consistency notes below.
+Each Worker step commits its database update and outbound messages together. Broker delivery follows the database commit. Processing is a separate step, so its status can be observed while work is in progress.
 
 ### States and demo business rule
 
@@ -231,8 +244,7 @@ stateDiagram-v2
     [*] --> Pending: Order.Create
     Pending --> Processing: Worker receives event
     Processing --> Completed: Amount at most 100000
-    Processing --> Failed: Processing throws
-    Failed --> Processing: MassTransit retries delivery
+    Processing --> Failed: Retries exhausted and fault consumed
 ```
 
 | Value | Status | Dashboard label | Behavior |
@@ -240,24 +252,38 @@ stateDiagram-v2
 | `0` | Pending | Pending (In Queue) | Initial persisted state |
 | `1` | Processing | Processing... | Worker has started an attempt |
 | `2` | Completed | Completed | Successful attempt; `ProcessedAtUtc` is set |
-| `3` | Failed | Failed (DLQ) | Attempt failed; failure reason and timestamp are stored |
+| `3` | Failed | Failed (DLQ) | Processing fault consumed after retries; failure reason and timestamp are stored |
 
 The Worker simulates a three-second operation. An amount **greater than `100000`** throws `InvalidOperationException`; an amount equal to the threshold does not.
 
-The entity methods do not enforce a state machine. A retry or duplicate delivery can move an existing order back into Processing. In particular, the diagram describes the normal processing path, not an enforced set of allowed transitions.
+The creation consumer skips Completed and Failed orders. For an order already Processing it reschedules work, allowing an event interrupted by an older Worker version to recover. Every `ProcessOrder` message uses the order ID as its message ID, so the processing inbox can deduplicate these rescheduled messages within its detection window. The processing consumer only acts on orders in Processing. The entity methods themselves do not enforce a state machine, so the diagram describes the consumer flow rather than universally enforced transitions.
 
 ## Messaging, consistency, and failure handling
 
 ### Integration events
 
-Contracts live in [OrderFlow.Application/Orders](OrderFlow.Application/Orders):
+Public integration events live in [OrderFlow.Application/Orders](OrderFlow.Application/Orders); the Worker also defines its own processing message.
 
 | Contract | Producer | Consumer | Fields |
 |---|---|---|---|
 | `OrderCreatedEvent` | API's `OrderService` | Worker's `OrderCreatedConsumer` | `OrderId`, `CustomerName`, `TotalAmount`, `CreatedAtUtc` |
+| `ProcessOrder` | Worker's `OrderCreatedConsumer` | Worker's `ProcessOrderConsumer` | `OrderId`; sent directly to `process-order` |
 | `OrderStatusChangedEvent` | Worker | API's `OrderStatusChangedConsumer` | `OrderId`, `NewStatus`, `FailureReason`, `UpdatedAtUtc` |
+| `Fault<ProcessOrder>` | MassTransit after failed processing | Worker's `ProcessOrderFaultConsumer` | Original message and exception details; sent to `process-order-fault` |
 
-MassTransit uses a kebab-case endpoint formatter and automatically configures consumer endpoints. The default receive queue names for these consumers are `order-created` and `order-status-changed`.
+MassTransit uses a kebab-case endpoint formatter and automatically configures consumer endpoints. The receive queue names are `order-created`, `process-order`, `process-order-fault`, and `order-status-changed`.
+
+`ProcessOrder` is sent to a named queue rather than published. Its fault address points to the fault queue. RabbitMQ's `queue:` send topology can create the destination queue and binding even if that consumer has not started yet.
+
+#### Who calls `ProcessOrderConsumer`?
+
+`OrderCreatedConsumer` does not call `ProcessOrderConsumer` directly:
+
+1. [`OrderCreatedConsumer`](OrderFlow.Worker/Consumers/OrderCreatedConsumer.cs) sends a `ProcessOrder` message to `queue:process-order`. Its consumer outbox saves the message alongside the Processing status.
+2. After the transaction commits, MassTransit delivers the message to the RabbitMQ `process-order` queue.
+3. MassTransit receives the queued message and calls [`ProcessOrderConsumer.Consume`](OrderFlow.Worker/Consumers/ProcessOrderConsumer.cs). The consumer is registered for that queue in [`OrderFlow.Worker/Program.cs`](OrderFlow.Worker/Program.cs).
+
+If processing exhausts its retries, MassTransit sends a fault message to `process-order-fault`, where `ProcessOrderFaultConsumer` records the failure.
 
 ### API transactional bus outbox
 
@@ -275,15 +301,15 @@ flowchart LR
 
 This removes the API's database-write-versus-publish gap: an accepted order does not depend on a successful direct broker publish inside the HTTP request. Broker delivery can happen after the transaction commits.
 
-> [!IMPORTANT]
-> **The API bus outbox does not make the entire system exactly-once.** It protects the order-creation database transaction, not every consumer, database update, or browser notification.
+The inbox and outboxes protect the database and message-processing steps; SignalR delivery is separate from those transactions.
 
 - **SQL dependency:** SQL Server must be available for order creation; the outbox does not remove that dependency.
 - **Lost responses:** An API response can be lost after the database commit; the caller must reuse the idempotency key when retrying.
-- **Message redelivery:** Consumers must tolerate duplicate deliveries.
-- **Consumer inbox/outbox:** The shared infrastructure registers the bus outbox in both hosts, but it does not explicitly configure a consumer EF inbox/outbox using receive-endpoint middleware. An `InboxState` table alone does not enable consumer deduplication.
-- **Worker consistency:** The Worker's status writes and published status events must not be assumed to have the same atomicity guarantee as API order creation.
-- **Browser notifications:** SignalR messages are not a durable event log and are not replayed to disconnected browsers.
+- **Consumer inbox/outbox:** Receive endpoints use the EF consumer outbox. The inbox tracks a message ID per endpoint for a finite duplicate-detection window. `ProcessOrder` uses the order ID as its message ID, and the consumers also check the order's status.
+- **Worker consistency:** Each processing stage commits its order change and outgoing messages in the same SQL transaction. Delivery to RabbitMQ occurs after commit and can be retried.
+- **Concurrent messages:** Terminal-state checks are not a database concurrency lock. Any future producer of `ProcessOrder` must preserve the stable message ID rather than relying on status checks alone.
+- **Published-event topology:** A published RabbitMQ event can be lost if its consumer queue has never been created and bound. Start the consumers or provision their topology before publishing the first events.
+- **Browser notifications:** A notification can be missed or delivered more than once. A duplicate causes a cache refresh, not another order processing attempt; on reconnection the browser refreshes its queries.
 
 ### Idempotency
 
@@ -295,18 +321,15 @@ Keys are currently global, not scoped to a user or tenant. Reusing a key with a 
 
 ### Retries and error queues
 
-The Worker has three configured retries at **1, 3, and 5 seconds**, in addition to the initial attempt.
+Each Worker endpoint has three configured retries at **1, 3, and 5 seconds**, in addition to the initial attempt. Retry middleware is configured before the consumer outbox so failed attempts roll back before retrying.
 
-On a processing exception, the Worker:
+For an order-processing exception:
 
-1. Logs the error.
-2. Marks the order Failed.
-3. Publishes a failed-status event and saves changes.
-4. Rethrows so MassTransit can apply its retry policy.
+1. The failed attempt's database transaction and outgoing messages roll back; the order remains Processing during retries.
+2. After retries are exhausted, MassTransit sends `ProcessOrder` to `process-order_error` and sends `Fault<ProcessOrder>` to the configured fault queue.
+3. The fault consumer marks the order Failed and commits the failed-status event with that change.
 
-After retries are exhausted, MassTransit moves the failed message to the receive endpoint's `_error` queue, normally `order-created_error`.
-
-The dashboard label **Failed (DLQ)** is only a display label. An order can be marked Failed while another retry is still pending; the label is not confirmation that the message has already reached the error queue.
+The dashboard label **Failed (DLQ)** is a display label, not a live query of RabbitMQ. Fault handling is asynchronous and can itself fail; inspect its endpoint and error queue if an order remains Processing.
 
 There is no automated replay endpoint or operator dashboard for error-queue messages. If a consumed event references a missing order, the Worker currently logs a warning and returns rather than failing the message.
 
@@ -348,7 +371,7 @@ Connection behavior:
 - SignalR normally negotiates and establishes a WebSocket connection, with transport fallback handled by the library.
 - Automatic reconnection delays are `0`, `2000`, `5000`, and `10000` milliseconds.
 - Failed initial connections, or connections closed after automatic retries are exhausted, are retried every five seconds.
-- Connecting or reconnecting also invalidates order queries to recover changes missed while disconnected.
+- Connecting invalidates order queries; reconnecting invalidates all queries to recover changes missed while disconnected.
 - Stopping the service cancels its scheduled retry.
 
 `OrderHub.SubscribeToOrder` can add a connection to an order group, but the UI does not call it. The API currently sends status notifications with `Clients.All`, not to those groups.
@@ -392,7 +415,7 @@ There is also a customer-name index. The current substring search uses `Contains
 |---|---|
 | `OutboxMessage` | Persisted outbound message data |
 | `OutboxState` | State used to deliver bus-outbox batches |
-| `InboxState` | MassTransit inbox entity; receive-endpoint deduplication is not explicitly enabled |
+| `InboxState` | Tracks received message IDs per endpoint for the duplicate-detection window |
 | `__EFMigrationsHistory` | EF Core's applied-migration history |
 
 The checked-in migrations include `InitialCreate` and `SyncOutboxModel`. The second migration aligns the MassTransit outbox schema and indexes.
@@ -579,11 +602,11 @@ Every checked-in Deployment has one replica and a `Recreate` strategy. Updating 
 
 | Workload | CPU request / limit | Memory request / limit |
 |---|---|---|
-| API | `25m` / `500m` | `128Mi` / `512Mi` |
-| Worker | `25m` / `500m` | `128Mi` / `512Mi` |
-| Client | `25m` / `200m` | `64Mi` / `128Mi` |
-| SQL Server | `50m` / `1000m` | `1.5Gi` / `2.5Gi` |
-| RabbitMQ | `25m` / `500m` | `128Mi` / `512Mi` |
+| API | `10m` / `500m` | `128Mi` / `512Mi` |
+| Worker | `10m` / `500m` | `128Mi` / `512Mi` |
+| Client | `10m` / `200m` | `64Mi` / `128Mi` |
+| SQL Server | `10m` / `1000m` | `1Gi` / `2Gi` |
+| RabbitMQ | `10m` / `500m` | `128Mi` / `512Mi` |
 | Migrator | `25m` / `500m` | `128Mi` / `512Mi` |
 
 Only the API has explicit liveness/readiness probes in these manifests. Both call `/health` on port 8080. There are no registered SQL Server or RabbitMQ dependency health checks, so a healthy response does not prove that order processing works end to end.
@@ -896,7 +919,7 @@ Backend:
 ```powershell
 dotnet restore .\OrderFlow.slnx
 dotnet build .\OrderFlow.slnx --configuration Release --no-restore
-dotnet test .\OrderFlow.Domain.Tests --configuration Release --no-build
+dotnet test .\OrderFlow.slnx --configuration Release --no-build
 ```
 
 Frontend:
@@ -914,6 +937,7 @@ Current test coverage is intentionally small:
 | Test | What it verifies |
 |---|---|
 | `OrderTests.Create_WithZeroAmount_ThrowsArgumentException` | Domain creation rejects a zero amount |
+| `OrderConsumerTests` | Creation schedules processing with a stable message ID, terminal orders are skipped, and faults do not overwrite completed orders |
 | `client\tests\order-signalr.test.mjs` | Initial connection retry, cache invalidation, reconnect recovery, and retry cancellation using a mocked SignalR connection |
 
 There is no checked-in SQL Server/RabbitMQ integration-test suite, browser end-to-end suite, or automated concurrent-idempotency test. Passing these tests is not proof of end-to-end distributed correctness.
@@ -968,12 +992,13 @@ This is a learning project, not a production-ready order platform. The most impo
 | TLS | The checked-in public Ingress has no TLS configuration or domain. HTTPS needs a supported ingress/gateway setup, DNS, and a trusted certificate. |
 | Ingress lifecycle | The deployment uses legacy AKS managed NGINX routing. Review Microsoft's [Gateway API migration guidance](https://learn.microsoft.com/en-us/azure/aks/app-routing-gateway-api); the documented managed NGINX support window ended in November 2026. |
 | Broker configuration | The Kubernetes RabbitMQ Deployment does not inject `RABBITMQ_DEFAULT_USER/PASS` from the application Secret. Ensure broker-side credentials match the API/Worker credentials; Compose already wires both sides. |
+| Broker topology | Published events have no destination until the corresponding consumer queue is created and bound. Provision or start consumers before the first events are published. |
 | Authorization | No user authentication/ownership model is implemented. Status broadcasts go to all connected clients. |
 | Idempotency | Unique-key races are not mapped to replay responses; no body fingerprint, tenant scope, or expiration policy exists. |
-| Consumer consistency | No explicit receive-endpoint EF inbox/outbox or completed-order redelivery guard is configured. Do not claim exactly-once processing. |
-| Retry semantics | Permanent business-rule failures are retried like transient failures. Failed status is saved on every failed attempt. |
+| Consumer consistency | Inbox deduplication is time-limited and keyed by message ID. Future producers of `ProcessOrder` must preserve the stable order-based message ID; terminal-state checks alone are not a concurrency lock. |
+| Retry semantics | Permanent business-rule failures are retried like transient failures. The order stays Processing until the asynchronous fault consumer records Failed. |
 | Domain transitions | Transitions are unguarded, and failure metadata is not cleared by every later transition. |
-| Event/UI timing | Status publication precedes the Worker's save call. A notification-triggered refetch can race with persistence; stronger transactional consumer handling would address this boundary. |
+| Event/UI timing | Status events are delivered after their Worker transaction commits, but SignalR notifications are not durable and can be missed while a browser is disconnected. |
 | Validation | UI, domain, and database constraints are not fully mirrored by API validation/error mapping. |
 | Pagination | GUID sorting is not a guarantee of chronological ordering in SQL Server. |
 | Health and observability | Basic health endpoint and logs exist; dependency health, metrics, tracing, and alerting are not configured here. |

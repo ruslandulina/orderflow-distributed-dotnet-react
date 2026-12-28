@@ -2,12 +2,13 @@
 using Microsoft.EntityFrameworkCore;
 using OrderFlow.Application.Abstractions;
 using OrderFlow.Application.Orders;
+using OrderFlow.Domain.Entities;
+using OrderFlow.Worker.Messages;
 
 namespace OrderFlow.Worker.Consumers;
 
 internal sealed class OrderCreatedConsumer(
 	IApplicationDbContext dbContext,
-	IPublishEndpoint publishEndpoint,
 	ILogger<OrderCreatedConsumer> logger) : IConsumer<OrderCreatedEvent>
 {
 	public async Task Consume(ConsumeContext<OrderCreatedEvent> context)
@@ -24,44 +25,27 @@ internal sealed class OrderCreatedConsumer(
 			return;
 		}
 
-		// Transition to Processing and publish status change event to RabbitMQ
-		order.MarkAsProcessing();
-		await publishEndpoint.Publish(
-			new OrderStatusChangedEvent(order.Id, order.Status, null, DateTime.UtcNow),
-			context.CancellationToken);
-		await dbContext.SaveChangesAsync(context.CancellationToken);
-
-		try
+		if (order.Status is OrderStatus.Completed or OrderStatus.Failed)
 		{
-			// Simulate heavy background processing (3 seconds)
-			await Task.Delay(TimeSpan.FromSeconds(3), context.CancellationToken);
+			logger.LogInformation("[Worker] Order {OrderId} is already {Status}; skipping creation event", order.Id, order.Status);
+			return;
+		}
 
-			// Simulate business failure to demonstrate Retry & Dead Letter Queue
-			if (message.TotalAmount > 100_000)
-			{
-				throw new InvalidOperationException("Amount exceeds automatic approval limit.");
-			}
-
-			order.MarkAsCompleted();
-			await publishEndpoint.Publish(
+		if (order.Status == OrderStatus.Pending)
+		{
+			order.MarkAsProcessing();
+			await context.Publish(
 				new OrderStatusChangedEvent(order.Id, order.Status, null, DateTime.UtcNow),
 				context.CancellationToken);
-			await dbContext.SaveChangesAsync(context.CancellationToken);
-
-			logger.LogInformation("[Worker] Order {OrderId} successfully completed", message.OrderId);
 		}
-		catch (Exception ex)
+
+		// A stable message ID deduplicates rescheduled processing within the inbox window.
+		var endpoint = await context.GetSendEndpoint(new Uri($"queue:{ProcessOrder.QueueName}"));
+		await endpoint.Send(new ProcessOrder(order.Id), send =>
 		{
-			logger.LogError(ex, "[Worker] Failed to process Order {OrderId}", message.OrderId);
-
-			order.MarkAsFailed(ex.Message);
-			await publishEndpoint.Publish(
-				new OrderStatusChangedEvent(order.Id, order.Status, ex.Message, DateTime.UtcNow),
-				context.CancellationToken);
-			await dbContext.SaveChangesAsync(context.CancellationToken);
-
-			// Rethrow to trigger MassTransit retry policy and eventual DLQ routing
-			throw;
-		}
+			send.MessageId = order.Id;
+			send.FaultAddress = new Uri($"queue:{ProcessOrder.FaultQueueName}");
+		}, context.CancellationToken);
+		await dbContext.SaveChangesAsync(context.CancellationToken);
 	}
 }

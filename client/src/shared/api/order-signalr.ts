@@ -35,7 +35,7 @@ class OrderSignalRService {
     });
 
     connection.onreconnected(() => {
-      this.invalidateOrders(queryClient);
+      void queryClient.invalidateQueries();
     });
 
     connection.onclose((error) => {

@@ -30,7 +30,7 @@ spec:
               readOnly: true
           resources:
             requests:
-              cpu: "25m"
+              cpu: "10m"
               memory: "128Mi"
             limits:
               cpu: "500m"
@@ -97,7 +97,7 @@ spec:
               readOnly: true
           resources:
             requests:
-              cpu: "25m"
+              cpu: "10m"
               memory: "128Mi"
             limits:
               cpu: "500m"
@@ -133,7 +133,7 @@ spec:
             - containerPort: 80
           resources:
             requests:
-              cpu: "25m"
+              cpu: "10m"
               memory: "64Mi"
             limits:
               cpu: "200m"

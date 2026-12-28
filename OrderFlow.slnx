@@ -17,4 +17,5 @@
     <BuildDependency Project="OrderFlow.Domain/OrderFlow.Domain.csproj" />
   </Project>
   <Project Path="OrderFlow.Worker/OrderFlow.Worker.csproj" Id="ef3b0a93-39cb-475b-8d82-b4d4e222d6c8" />
+  <Project Path="OrderFlow.Worker.Tests/OrderFlow.Worker.Tests.csproj" />
 </Solution>

@@ -12,7 +12,8 @@ public static class DependencyInjection
 	public static IServiceCollection AddInfrastructure(
 		this IServiceCollection services,
 		IConfiguration configuration,
-		Action<IBusRegistrationConfigurator>? configureConsumers = null)
+		Action<IBusRegistrationConfigurator>? configureConsumers = null,
+		Action<IReceiveEndpointConfigurator>? configureReceiveEndpoint = null)
 	{
 		// 1. Configure MS SQL Server + EF Core
 		var connectionString = configuration.GetConnectionString("DefaultConnection")
@@ -39,6 +40,12 @@ public static class DependencyInjection
 			{
 				outbox.UseSqlServer();
 				outbox.UseBusOutbox();
+			});
+
+			busConfig.AddConfigureEndpointsCallback((context, _, endpoint) =>
+			{
+				configureReceiveEndpoint?.Invoke(endpoint);
+				endpoint.UseEntityFrameworkOutbox<ApplicationDbContext>(context);
 			});
 
 			busConfig.UsingRabbitMq((context, cfg) =>

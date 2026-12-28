@@ -43,10 +43,15 @@ test('retries failed connections and refreshes orders after reconnecting', async
   t.mock.method(HubConnectionBuilder.prototype, 'build', () => connection);
 
   let invalidations = 0;
+  let allInvalidations = 0;
   const queryClient = {
-    invalidateQueries: ({ predicate }) => {
-      assert.equal(predicate({ queryKey: [{ _id: 'getApiV1Orders', _infinite: true }] }), true);
-      assert.equal(predicate({ queryKey: [{ _id: 'otherQuery' }] }), false);
+    invalidateQueries: (options) => {
+      if (options) {
+        assert.equal(options.predicate({ queryKey: [{ _id: 'getApiV1Orders', _infinite: true }] }), true);
+        assert.equal(options.predicate({ queryKey: [{ _id: 'otherQuery' }] }), false);
+      } else {
+        allInvalidations++;
+      }
       invalidations++;
       return Promise.resolve();
     },
@@ -65,6 +70,7 @@ test('retries failed connections and refreshes orders after reconnecting', async
   onUpdate({ orderId: 'order-1', status: 1 });
   onReconnected();
   assert.equal(invalidations, 3);
+  assert.equal(allInvalidations, 1);
 
   onClose(new Error('Reconnect attempts exhausted'));
   t.mock.timers.tick(5000);
