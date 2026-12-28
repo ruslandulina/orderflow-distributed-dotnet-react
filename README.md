@@ -2,9 +2,15 @@
 
 An event-driven order-processing pet project built with .NET 10, React, SQL Server, RabbitMQ, and SignalR, deployed to Azure Kubernetes Service through GitHub Actions.
 
+> [!NOTE]
+> **This is a pet project for learning and experimentation, not a production-ready order platform.**
+
 The API accepts an order quickly, a separate Worker processes it asynchronously, and the dashboard refreshes its data when it receives a status notification. The project demonstrates application layering, a transactional bus outbox, background consumers, retries, cursor pagination, real-time notifications, containerization, and Azure OIDC-based delivery.
 
 > **Scope:** This document describes the checked-in implementation, not an idealized production architecture. Azure infrastructure was also checked against the running AKS cluster on **2026-12-28**. Optional features and implementation gaps are identified explicitly.
+
+> [!WARNING]
+> **Architecture limitations:** Order creation depends on SQL Server, and the outbox does not guarantee exactly-once processing. Consumers can receive duplicate messages, Worker updates and status events do not have a guaranteed shared transaction, and SignalR notifications are not replayed. In AKS, SQL Server and RabbitMQ have no configured persistent volumes; the public ingress has no TLS, and the application has no user authentication. See [messaging and consistency](#messaging-consistency-and-failure-handling) and the [full limitations list](#current-limitations-and-next-steps).
 
 ## Contents
 
@@ -269,15 +275,15 @@ flowchart LR
 
 This removes the API's database-write-versus-publish gap: an accepted order does not depend on a successful direct broker publish inside the HTTP request. Broker delivery can happen after the transaction commits.
 
-It does **not** make every operation in the system exactly-once:
+> [!IMPORTANT]
+> **The API bus outbox does not make the entire system exactly-once.** It protects the order-creation database transaction, not every consumer, database update, or browser notification.
 
-- SQL Server still has to be available for order creation.
-- An API response can be lost after the database commit; the caller must reuse the idempotency key when retrying.
-- Consumers must tolerate redelivery.
-- The shared infrastructure registers the bus outbox in both hosts, but it does not explicitly configure a consumer EF inbox/outbox using receive-endpoint middleware.
-- Having an `InboxState` table in the model does not itself enable consumer deduplication.
-- The Worker's status writes and published status events must not be assumed to have the same atomicity guarantee as API order creation.
-- SignalR messages are not a durable event log and are not replayed to disconnected browsers.
+- **SQL dependency:** SQL Server must be available for order creation; the outbox does not remove that dependency.
+- **Lost responses:** An API response can be lost after the database commit; the caller must reuse the idempotency key when retrying.
+- **Message redelivery:** Consumers must tolerate duplicate deliveries.
+- **Consumer inbox/outbox:** The shared infrastructure registers the bus outbox in both hosts, but it does not explicitly configure a consumer EF inbox/outbox using receive-endpoint middleware. An `InboxState` table alone does not enable consumer deduplication.
+- **Worker consistency:** The Worker's status writes and published status events must not be assumed to have the same atomicity guarantee as API order creation.
+- **Browser notifications:** SignalR messages are not a durable event log and are not replayed to disconnected browsers.
 
 ### Idempotency
 
